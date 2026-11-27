@@ -1,0 +1,166 @@
+``` =====================================================================
+UTS TK121 - Threat Hunting & CTI  |  Hunting queries (Splunk SPL)
+Dataset : WitFoo Precinct6 v2.1.0 (signals.parquet -> CSV, lihat README)
+Index   : precinct6   (_time = kolom "timestamp", epoch detik, UTC)
+Catatan : setiap query di sini punya padanan DuckDB SQL yang SUDAH
+          dijalankan di notebook (bagian 2, 3, dan 6) -> hasilnya bisa
+          dibandingkan 1:1.
+===================================================================== ```
+
+
+``` ---------------------------------------------------------------------
+Q1  [H1]  Korelasi 2 sumber: IP eksternal yang memicu alert WAF DAN
+          terlihat probing di Cisco ASA dalam jendela 1 jam
+Field   : src_ip, product_name, cat (WF=alert WAF), Deny <proto> src <zone>,
+          rt (waktu event WAF, epoch ms), jam lokal ASA
+Logika  : normalisasi waktu kedua sumber -> filter alert WAF + deny dari
+          zona outside -> agregasi per src_ip -> wajib muncul di 2 sumber
+--------------------------------------------------------------------- ```
+index=precinct6 org_id="ORG-0005"
+    (product_name="Barracuda WAF" OR (product_name="ASA Firewall" action="block"))
+| rex field=message_sanitized "cat=(?<waf_cat>[A-Z]+)"
+| rex field=message_sanitized "rt=(?<rt>\d+)"
+| rex field=message_sanitized "externalId=(?<eid>\S+)"
+| rex field=message_sanitized "Deny (?<proto>\w+) src (?<src_zone>[\w-]+):"
+| rex field=message_sanitized "^<\d+>(?<asa_local>\w{3} +\d+ \d{4} \d\d:\d\d:\d\d)"
+| where (product_name="Barracuda WAF" AND waf_cat="WF") OR (product_name="ASA Firewall" AND src_zone="outside")
+``` ASA clock: jam lokal UTC-5 dan skew ~10m47s -> pakai jam perangkat, bukan _time ```
+| eval event_time=if(product_name="Barracuda WAF", rt/1000, strptime(asa_local, "%b %d %Y %H:%M:%S") + 5*3600)
+| dedup eid keepempty=true
+| eval src=if(product_name="Barracuda WAF","WAF","ASA"),
+       asa_port=if(src="ASA", proto."/".coalesce(dst_port,"-"), null())
+| stats min(event_time) AS first_seen max(event_time) AS last_seen
+        count(eval(src="WAF")) AS waf_alerts count(eval(src="ASA")) AS asa_denies
+        values(message_type) AS waf_alert_types values(asa_port) AS asa_probe_ports
+        dc(dst_ip) AS targets BY src_ip
+| where waf_alerts>0 AND asa_denies>0 AND (last_seen-first_seen)<=3600
+``` tuning: buang bot terverifikasi (lihat lookup verified_bots.csv: reverse-DNS/ASN, BUKAN user-agent saja) ```
+| lookup verified_bots.csv src_ip OUTPUT bot_name
+| where isnull(bot_name)
+| convert ctime(first_seen) ctime(last_seen)
+| sort first_seen
+``` Hasil di notebook: 6 IP sebelum tuning -> 2 IP setelah tuning
+    (100.64.35.72 MGLNDD, 100.64.37.148 IP blacklist ke SSL-VPN) ```
+
+
+``` ---------------------------------------------------------------------
+Q2  [H1]  Validasi: apakah ada request dari IP penyerang yang LOLOS WAF?
+Field   : cat=TR (trafik diteruskan), outcome (HTTP status), request, UA
+Logika  : tandai IP yang pernah memicu alert -> ambil trafik TR dari IP itu
+          -> status 2xx/3xx ke path non-statis = kandidat bypass (review)
+--------------------------------------------------------------------- ```
+index=precinct6 org_id="ORG-0005" product_name="Barracuda WAF"
+| rex field=message_sanitized "cat=(?<waf_cat>[A-Z]+)"
+| rex field=message_sanitized "outcome=(?<http_status>\d+)"
+| rex field=message_sanitized " request=(?<request>\S+)"
+| rex field=message_sanitized "requestClientApplication=\"(?<ua>[^\"]*)\""
+| rex field=message_sanitized "externalId=(?<eid>\S+)"
+| dedup eid
+| eventstats count(eval(waf_cat="WF")) AS alert_cnt BY src_ip
+| where alert_cnt>0 AND waf_cat="TR"
+| eval static=if(match(request, "(?i)\.(css|js|png|jpg|gif|svg|woff2?)$|/Common/"), 1, 0)
+| eval verdict=case(match(http_status,"^[23]") AND static=0, "REVIEW - request dinamis lolos",
+                    match(http_status,"^[23]"), "aset statis / halaman publik",
+                    true(), "gagal (4xx/5xx)")
+| stats count AS requests values(http_status) AS status values(request) AS paths values(ua) AS user_agent BY src_ip verdict
+| sort - verdict
+
+
+``` ---------------------------------------------------------------------
+Q3  [H1]  Rule WAF Remote File Inclusion - versi TUNED
+Masalah : 8 alert RFI unik = GPTBot mengikuti link tracking newsletter
+          /comm/AndarTrack.jsp?...&F=https://<situs-sah>
+Logika  : tetap alert untuk RFI, KECUALI parameter F di endpoint tracking
+          berisi URL http(s) biasa tanpa ekstensi skrip & tanpa query string
+--------------------------------------------------------------------- ```
+index=precinct6 product_name="Barracuda WAF" message_type="REMOTE_FILE_INCLUSION"
+| rex field=message_sanitized "externalId=(?<eid>\S+)"
+| rex field=message_sanitized " request=(?<request>\S+)"
+| rex field=message_sanitized "Parameter\\\\=\"(?<param>[^\"]+)\" value\\\\=\"(?<value>[^\"]+)\""
+| rex field=message_sanitized "requestClientApplication=\"(?<ua>[^\"]*)\""
+| dedup eid
+| eval value_clean=replace(value, "\\\\", "")
+| eval allowlisted=if(request="/comm/AndarTrack.jsp" AND param="F"
+                      AND match(value_clean, "^https?://[^?]+$")
+                      AND NOT match(value_clean, "(?i)\.(php|txt|inc|sh|pl)(\W|$)"), 1, 0)
+| where allowlisted=0
+| table _time src_ip dst_ip request param value_clean ua
+``` Hasil di notebook: 8 alert -> 0 alert. Event yang di-allowlist tetap tersimpan (tidak di-drop). ```
+
+
+``` ---------------------------------------------------------------------
+Q4  [H1]  Rule baru: probing SSL-VPN dari IP reputasi buruk
+Logika  : request ke endpoint login VPN (FortiGate /remote/login*, dll.)
+          yang ditolak reputasi (GRIP/BBL) ATAU didahului port-probe ASA
+--------------------------------------------------------------------- ```
+index=precinct6 org_id="ORG-0005" product_name="Barracuda WAF"
+| rex field=message_sanitized " request=(?<request>\S+)"
+| rex field=message_sanitized "msg=\[(?<waf_msg>[^\]]*)\]"
+| where match(request, "(?i)^/(remote/login|remote/logincheck|dana-na/|global-protect/|\+CSCOE\+/)")
+| join type=left src_ip
+    [ search index=precinct6 org_id="ORG-0005" product_name="ASA Firewall" action="block"
+      | stats dc(dst_port) AS asa_ports count AS asa_denies BY src_ip ]
+| eval severity=case(message_type="GRIP_IP_BLACKLISTED" AND asa_denies>0, "high",
+                     message_type="GRIP_IP_BLACKLISTED" OR asa_denies>0, "medium",
+                     true(), "low")
+| table _time src_ip dst_ip request message_type waf_msg asa_ports asa_denies severity
+``` Hasil: 100.64.37.148 -> /remote/logincheck, BBL Policy Match + probe TCP/6080 = high ```
+
+
+``` ---------------------------------------------------------------------
+Q5  [H2]  Falcon: deduplikasi deteksi & pisahkan re-ingest dari deteksi baru
+Field   : detection_id, behaviors{}.timestamp, display_name, technique_id,
+          filename, cmdline, parent_cmdline, pattern_disposition_details
+Logika  : parse JSON -> 1 baris per detection_id -> hitung lag antara waktu
+          perilaku asli vs waktu ingest -> lag >24 jam = re-ingest (suppress)
+--------------------------------------------------------------------- ```
+index=precinct6 product_name="Falcon" message_type="endpoint_protection_event"
+| rex field=message_sanitized "message=(?<det>\{.+\})"
+| spath input=det path=detection_id                         output=detection_id
+| spath input=det path=device.hostname                      output=host
+| spath input=det path=behaviors{0}.timestamp               output=behavior_ts
+| spath input=det path=behaviors{0}.display_name            output=detection
+| spath input=det path=behaviors{0}.technique_id            output=technique
+| spath input=det path=behaviors{0}.filename                output=process
+| spath input=det path=behaviors{0}.parent_details.parent_cmdline output=parent
+| spath input=det path=behaviors{0}.user_name               output=user
+| spath input=det path=behaviors{0}.pattern_disposition_details.fs_operation_blocked output=fs_blocked
+| spath input=det path=behaviors{0}.pattern_disposition_details.operation_blocked    output=op_blocked
+| spath input=det path=behaviors{0}.pattern_disposition_details.quarantine_file      output=quarantined
+| eval behavior_epoch=strptime(behavior_ts, "%Y-%m-%dT%H:%M:%SZ"),
+       lag_hours=round((_time-behavior_epoch)/3600, 1)
+| stats count AS raw_rows earliest(_time) AS first_ingest min(lag_hours) AS min_lag_h
+        values(host) AS host values(user) AS user values(detection) AS detection values(technique) AS technique
+        values(process) AS process values(parent) AS parent values(fs_blocked) AS fs_blocked
+        values(op_blocked) AS op_blocked values(quarantined) AS quarantined BY detection_id behavior_ts
+| eval status=if(min_lag_h>24, "RE-INGEST (suppress, tidak buat insiden baru)", "FRESH - triage")
+| convert ctime(first_ingest)
+| sort behavior_ts
+``` Hasil di notebook: 58 baris -> 6 deteksi unik, 0 fresh (lag 6,9-76,8 hari) ```
+
+
+``` ---------------------------------------------------------------------
+Q6  [H2]  Mencari aktivitas lanjutan dari host/user yang terdeteksi
+Logika  : host/user/IP dari Q5 dicari di SEMUA sumber lain ORG-0004.
+          Kosong = tidak ada bukti lateral movement/C2 (tapi lihat visibility gap)
+--------------------------------------------------------------------- ```
+index=precinct6 org_id="ORG-0004" product_name!="Falcon"
+    (username IN ("USER-0801","USER-0802")
+     OR src_ip IN ("172.21.104.52","172.20.250.5","172.29.21.212","172.30.83.237")
+     OR dst_ip IN ("172.21.104.52","172.20.250.5","172.29.21.212","172.30.83.237")
+     OR "HOST-0029" OR "HOST-0030")
+| stats count BY product_name message_type
+
+
+``` ---------------------------------------------------------------------
+Q7  [Hygiene] Pisahkan noise "Blocked Action" dari lead keamanan
+Logika  : server dmz-2 yang query DNS ke resolver eksternal (UDP/53)
+          = masalah konfigurasi, bukan serangan -> rule terpisah
+--------------------------------------------------------------------- ```
+index=precinct6 org_id="ORG-0005" product_name="ASA Firewall" action="block"
+| rex field=message_sanitized "Deny (?<proto>\w+) src (?<src_zone>[\w-]+):\S+ dst (?<dst_zone>[\w-]+):"
+| eval category=if(src_zone="dmz-2" AND dst_port="53", "hygiene: DNS dmz-2 ke resolver luar", "security lead")
+| stats count AS denies dc(src_ip) AS sources BY category
+| eventstats sum(denies) AS total
+| eval pct=round(100*denies/total, 1)
+``` Hasil di notebook: 81.330 dari 95.062 deny (85,6%) adalah noise DNS dmz-2 ```

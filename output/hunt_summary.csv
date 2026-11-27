@@ -1,0 +1,3 @@
+hipotesis,deskripsi,hasil,confidence,dasar_keputusan
+H1,Recon & percobaan eksploitasi web perimeter ORG-0005,Sebagian terbukti: recon oportunistik TERBUKTI; eksploitasi berhasil TERBANTAH,Sedang,WAF+ASA berkorelasi per IP; semua alert DENY; request lolos hanya 4xx atau halaman publik; 8 alert RFI unik = GPTBot
+H2,Pra-ransomware / EDR tampering ORG-0004,Terbantah,Sedang–Tinggi,6 deteksi unik di-ingest ulang 7–77 hari kemudian; tamper=19 Jul 2024 (outage CF-291); VSS=uninstaller triPOS; PUP=fuzzdb ZAP; semua diblok
