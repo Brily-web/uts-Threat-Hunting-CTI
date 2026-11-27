@@ -2,7 +2,7 @@
 
 Demo threat hunting pada dataset **[WitFoo Precinct6 Cybersecurity v2.1.0](https://huggingface.co/datasets/witfoo/precinct6-cybersecurity)**. Prosesnya bisa dijalankan ulang dari awal: load data, query, korelasi multi-sumber, evidence timeline, pemetaan MITRE ATT&CK, sampai uji detection rule sebelum dan sesudah tuning.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/GANTI_USERNAME/GANTI_NAMA_REPO/blob/main/threat_hunting_precinct6.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Brily-web/uts-Threat-Hunting-CTI/blob/main/threat_hunting_precinct6.ipynb)
 
 > Setelah repo di-push, ganti `GANTI_USERNAME/GANTI_NAMA_REPO` di link badge di atas.
 
