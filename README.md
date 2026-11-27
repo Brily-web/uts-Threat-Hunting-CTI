@@ -4,7 +4,7 @@ Demo threat hunting pada dataset **[WitFoo Precinct6 Cybersecurity v2.1.0](https
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Brily-web/uts-Threat-Hunting-CTI/blob/main/threat_hunting_precinct6.ipynb)
 
-> Setelah repo di-push, ganti `GANTI_USERNAME/GANTI_NAMA_REPO` di link badge di atas.
+
 
 ## Isi repository
 
@@ -36,7 +36,7 @@ Kalau file dataset sudah ada di folder `data/` (`signals.parquet`, `attack_repor
 
 **Splunk (opsional):** sel di bagian 6 notebook mengekspor `output/splunk_subset.csv` (WAF, ASA, Falcon; sekitar 80 MB, tidak ikut di-commit). Import lewat *Add Data → Upload* dengan index `precinct6` dan timestamp dari kolom `timestamp` (epoch detik), lalu jalankan query di `queries/hunting_queries.spl`.
 
-## Catatan
+## Catatan kecil
 
 - Semua waktu dalam UTC (WIB = UTC+7).
 - Label `malicious/suspicious` di dataset berasal dari korelasi otomatis WitFoo Precinct, bukan ground truth analis.
